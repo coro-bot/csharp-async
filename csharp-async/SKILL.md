@@ -79,6 +79,16 @@ Identify who owns:
 
 If those are not explicit in the code or docs, fix that first.
 
+For every stateful async resource, define its supported operation protocol:
+
+- assign one owner, or explicitly name the allowed set of owners
+- list the operation combinations that may execute concurrently
+- serialize operation combinations that are not declared concurrent
+- define lifecycle states such as `Active`, `Stopping`, and `Disposed`
+- atomically close admission when shutdown begins
+- complete or cancel and observe admitted work before releasing the resource
+- release the underlying resource exactly once
+
 ### 2. Choose the right primitive
 
 Use this decision matrix:
@@ -109,6 +119,11 @@ Apply these rules unless the codebase has a stronger documented policy:
 - Do not probe synchronous state in async loops when the API can complete asynchronously. Example: avoid `reader.EndOfStream` in async methods; read until `ReadLineAsync(...)` returns `null`.
 - Pass `CancellationToken` into the actual async operation when an overload exists; do not only check the token between awaits.
 - Use `await using` for `IAsyncDisposable`.
+- Give the first `IAsyncDisposable.DisposeAsync()` caller ownership of cleanup and require that caller to await it. Complete later calls synchronously and successfully, and invoke the underlying disposer exactly once.
+- Publish the transition to `Stopping` or `Disposed` before invoking underlying cleanup so instance methods observe the lifecycle change immediately.
+- Use synchronization to publish state, release it, and then invoke user, provider, enumerator, or other external cleanup. Async calls can execute synchronously before returning an incomplete awaitable.
+- Consume each underlying `ValueTask` exactly once. Convert it once to `Task` when a separate documented contract requires multiple completion observers.
+- Represent coordinated multi-caller shutdown with a separately named `Task`-based close operation or completion property while preserving `IAsyncDisposable` repeated-call semantics.
 - In library/infrastructure code, prefer `ConfigureAwait(false)` unless the code must resume on a captured context.
 - For `TaskCompletionSource<T>`, prefer `TaskCreationOptions.RunContinuationsAsynchronously`.
 - For `SemaphoreSlim`, always `Release()` in `finally`.
@@ -122,6 +137,8 @@ For stream readers, SSE, and line-based protocols:
 
 - Read until the async API returns end-of-stream.
 - Pass cancellation into the read itself if supported.
+- Give each `IAsyncEnumerator<T>` one consumer. Have that consumer await each `MoveNextAsync()` before inspecting `Current` or requesting the next item.
+- Define the handoff from an in-flight move to disposal: signal the bound cancellation source when needed, observe the move's terminal result, and then let the owner await disposal.
 - Decide how partial buffered data is handled if the stream ends without a final separator.
 - Separate EOF from protocol completion. A stream can end cleanly without delivering the completion frame you expected.
 - Make timeout semantics activity-aware when streaming long model responses. Idle timeout and total timeout are different contracts.
@@ -168,6 +185,11 @@ Test behavior, not just syntax:
 - duplicate-start rejection
 - retry lineage or idempotency rules
 - disposal under failure
+- synchronous and asynchronous disposal failure observed by the first caller
+- repeated and concurrent disposal invokes underlying cleanup once while later calls complete synchronously and successfully
+- lifecycle state prevents new resource use from the moment disposal begins, including while cleanup is incomplete
+- each stateful resource has one documented owner and only its declared operation combinations overlap
+- shutdown closes admission, observes admitted work, and then releases the resource
 - callback or continuation reentrancy if `TaskCompletionSource<T>` is involved
 - semaphore release on exception and cancellation paths
 - background worker shutdown/drain behavior if channels or detached work are involved

@@ -116,6 +116,18 @@ Consumer-side note:
 - if enumeration should stop cooperatively, ensure the consumer passes cancellation into the enumeration contract rather than only checking a token inside the loop body
 - review both producer and consumer sides; async streams can look cancellable while still flowing the wrong token
 
+Operate each `IAsyncEnumerator<T>` as a single-consumer sequence:
+
+1. Assign one consumer ownership of the enumerator.
+2. Start one `MoveNextAsync()` operation and await it.
+3. Inspect and process `Current` only after the move succeeds.
+4. Complete processing before requesting the next item.
+5. During shutdown, signal cancellation through the bound token when needed.
+6. Observe the in-flight move's completion or cancellation.
+7. Let the same owner await `DisposeAsync()`.
+
+When a workload requires multiple consumers, put a queue or `Channel<T>` at the ownership boundary and keep enumeration itself single-consumer.
+
 ## Cancellation
 
 Cancellation must be pushed into the awaited operation whenever possible.
@@ -360,6 +372,20 @@ Safe baseline:
 - complete the writer explicitly when no more items will arrive
 - make queue depth and worker saturation observable
 
+## Stateful Async Operation Protocols
+
+Define supported behavior for every stateful async resource before selecting synchronization:
+
+1. Assign ownership.
+2. Declare which operation combinations may overlap, such as read/read, write/write, read/write, or operation/disposal.
+3. Serialize combinations that are not declared concurrent.
+4. Define lifecycle states such as `Active`, `Stopping`, and `Disposed`.
+5. Atomically close admission when entering `Stopping`.
+6. Complete or cancel and observe admitted operations according to the resource contract.
+7. Release each underlying resource exactly once.
+
+This protocol applies to async enumerators, streams, pipes, WebSockets, database cursors, provider adapters, background workers, and coordinated shutdown. The supported overlap differs by API, so derive it from that API's contract instead of assuming that asynchronous means concurrently usable.
+
 ## Async Disposal
 
 Use `await using` when the resource supports `IAsyncDisposable` and teardown can perform async work.
@@ -369,6 +395,54 @@ Review questions:
 - Does disposal need the cancellation token elsewhere before teardown?
 - Does disposal happen on every success, failure, and cancellation path?
 - Is there any hidden sync dispose in an async flow that blocks?
+
+### Repeated and concurrent disposal
+
+Give the first `IAsyncDisposable.DisposeAsync()` caller ownership of actual cleanup and require that caller to await it. Have calls after the first complete synchronously and successfully without invoking cleanup again. Let other instance methods observe the lifecycle transition and throw `ObjectDisposedException` after disposal begins.
+
+Use synchronization to publish the disposal transition, leave the synchronization boundary, and then invoke external cleanup. An async invocation executes synchronously until its first incomplete await, so this sequence keeps external throwing, blocking, or reentrant work outside the state-critical section.
+
+Consume each returned `ValueTask` exactly once. Convert it to `Task` exactly once when a separate internal contract genuinely requires task-like multi-consumer completion.
+
+For a sealed, single-owner wrapper, prefer a small interlocked state transition:
+
+```csharp
+private int _disposeStarted;
+
+public ValueTask DisposeAsync()
+{
+    if (Interlocked.CompareExchange(ref _disposeStarted, 1, 0) != 0)
+    {
+        return ValueTask.CompletedTask;
+    }
+
+    return DisposeCoreAsync();
+}
+
+private async ValueTask DisposeCoreAsync()
+{
+    await _inner.DisposeAsync().ConfigureAwait(false);
+}
+
+private void ThrowIfDisposed()
+{
+    ObjectDisposedException.ThrowIf(
+        Volatile.Read(ref _disposeStarted) != 0,
+        this);
+}
+```
+
+Keeping `DisposeCoreAsync()` asynchronous represents an exception thrown while invoking the underlying `DisposeAsync()` in the first caller's returned operation. Preserve this `async`/`await` boundary when the wrapped invocation can throw synchronously.
+
+This public disposal contract is different from coordinated shutdown. If several components must await the same teardown completion or inspect the same failure, expose a separately named `Task`-based close operation or completion property. Keep repeated public `DisposeAsync()` calls idempotent and synchronously successful.
+
+Required behavioral tests:
+
+- the first caller invokes and awaits underlying cleanup;
+- synchronous and asynchronous underlying failures reach the first caller;
+- repeated or concurrent calls invoke the underlying disposer exactly once;
+- calls after the first complete synchronously and successfully, including when the first cleanup later fails;
+- lifecycle state prevents new resource use immediately after disposal starts, while cleanup is still incomplete.
 
 ## Timeouts, Retries, and Streaming
 
@@ -997,6 +1071,7 @@ Concrete references:
 - `https://learn.microsoft.com/en-us/dotnet/api/system.io.textreader.readlineasync`
 - `https://learn.microsoft.com/en-us/dotnet/csharp/asynchronous-programming/async-return-types`
 - `https://learn.microsoft.com/en-us/dotnet/csharp/asynchronous-programming/generate-consume-asynchronous-stream`
+- `https://learn.microsoft.com/en-us/dotnet/api/system.iasyncdisposable.disposeasync`
 - `https://learn.microsoft.com/en-us/dotnet/standard/garbage-collection/implementing-disposeasync`
 - `https://learn.microsoft.com/en-us/dotnet/core/extensions/channels`
 - `https://learn.microsoft.com/en-us/dotnet/api/system.threading.tasks.taskcreationoptions`
