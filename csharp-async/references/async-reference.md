@@ -11,43 +11,6 @@ For contested async questions, prefer this reasoning order:
 3. simplest architecture that preserves the contract
 4. operational evidence that the contract can be debugged at 2 AM
 
-## Improvement Plan, Findings, And Beliefs
-
-This reference was expanded in response to a skeptic challenge: a shallow async rule sheet is dangerous because it invites cargo cult behavior. The correct response is not to remove guidance. The correct response is to make the guidance boundary-aware, contract-aware, and operationally defensible.
-
-### Findings
-
-- simplistic async rules fail most often at boundaries between UI code, server code, library code, and worker code
-- many production async bugs are really identity, timeout, retry, or cleanup bugs
-- developers often confuse:
-  - timing out the wait
-  - canceling the work
-  - abandoning the work
-- ambient context bugs are routinely misdiagnosed as `ConfigureAwait` bugs
-- detached tasks and ad hoc queueing create hidden ownership and observability failures
-
-### Beliefs
-
-- async guidance must optimize for correctness first, then simplicity
-- simplicity is still a requirement, but not if it erases real semantics
-- every meaningful async recommendation should answer:
-  - what starts the work
-  - what stops the work
-  - what identifies the work
-  - what makes the work visible
-  - how the work is debugged when it goes wrong
-- examples matter because async errors often hide inside code that looks superficially reasonable
-
-### Plan Shape
-
-This reference therefore aims to:
-
-1. define the contract before the primitive
-2. separate host-model rules from universal rules
-3. distinguish heuristic guidance from hard runtime truth
-4. include patterns and anti-patterns, not just statements
-5. include observability and incident response guidance, not just coding guidance
-
 ## Core Model
 
 Async code is not mainly about syntax sugar. It is about preserving a correct contract across suspension points. The contract includes:
@@ -572,7 +535,8 @@ Rules:
 
 - prefer `TaskCreationOptions.RunContinuationsAsynchronously`
 - make completion single-owner and idempotent
-- define what cancellation and timeout mean for the task source
+- pass the originating cancellation token to `TrySetCanceled(token)` so the resulting `OperationCanceledException` preserves cancellation identity
+- define whether cancellation means request, producer acknowledgment, or caller abandonment
 - prefer `TrySetResult` / `TrySetException` / `TrySetCanceled` when multiple completion races are possible
 - do not use `TaskCompletionSource<T>` as a queue, scheduler, or general orchestration substitute
 
@@ -581,31 +545,9 @@ Review questions:
 - can multiple paths call `SetResult`/`SetException`/`SetCanceled`?
 - can continuations run inline and cause reentrancy surprises?
 - is the producer lifetime clearly tied to the `TaskCompletionSource<T>` lifetime?
+- does the producer acknowledge termination, or does the bridge merely stop the caller from waiting?
 
-Concrete safe shape:
-
-```csharp
-var tcs = new TaskCompletionSource<string>(
-    TaskCreationOptions.RunContinuationsAsynchronously);
-
-registration = cancellationToken.Register(() =>
-{
-    tcs.TrySetCanceled(cancellationToken);
-});
-
-try
-{
-    BeginCallbackOperation(
-        onSuccess: value => tcs.TrySetResult(value),
-        onError: ex => tcs.TrySetException(ex));
-
-    return await tcs.Task.ConfigureAwait(false);
-}
-finally
-{
-    registration.Dispose();
-}
-```
+See the producer-acknowledged callback bridge under Concrete Patterns for the canonical shape.
 
 The important property is not just "uses TCS". It is "all completion paths are explicit and non-explosive under races."
 
@@ -766,24 +708,29 @@ Important:
 - this pattern is only correct if "no line received" is your actual definition of idle
 - if partial chunks count as progress, use a lower-level read contract instead
 
-### Safe callback bridge with `TaskCompletionSource<T>`
+### Producer-acknowledged callback bridge with `TaskCompletionSource<T>`
 
 ```csharp
 public static async Task<T> FromCallbackAsync<T>(
-    Action<Action<T>, Action<Exception>> begin,
+    Func<
+        CancellationToken,
+        Action<T>,
+        Action<Exception>,
+        Action,
+        IDisposable?> begin,
     CancellationToken cancellationToken)
 {
+    ArgumentNullException.ThrowIfNull(begin);
+    cancellationToken.ThrowIfCancellationRequested();
+
     var tcs = new TaskCompletionSource<T>(
         TaskCreationOptions.RunContinuationsAsynchronously);
 
-    using var registration = cancellationToken.Register(static state =>
-    {
-        ((TaskCompletionSource<T>)state!).TrySetCanceled();
-    }, tcs);
-
-    begin(
+    using var subscription = begin(
+        cancellationToken,
         value => tcs.TrySetResult(value),
-        ex => tcs.TrySetException(ex));
+        exception => tcs.TrySetException(exception),
+        () => tcs.TrySetCanceled(cancellationToken));
 
     return await tcs.Task.ConfigureAwait(false);
 }
@@ -792,8 +739,15 @@ public static async Task<T> FromCallbackAsync<T>(
 The key properties are:
 
 - all completion paths use `TrySet*`
-- cancellation is wired into the actual task representation
+- the producer receives the cancellation token and cooperatively stops its work
+- the producer invokes the cancellation callback only after it has reached its documented terminal state
+- `TrySetCanceled(cancellationToken)` preserves cancellation identity for the awaiting caller
+- the returned subscription detaches callbacks after the acknowledged terminal result
 - continuations do not inline unpredictably into the producer callback
+
+`CancellationToken.IsCancellationRequested` proves that cancellation was requested; it does not prove that the producer terminated. The cancellation callback in this contract is the producer's acknowledgment that it has stopped and will not publish another effect through this operation.
+
+A callback API that cannot accept cancellation or acknowledge termination cannot provide this contract. A bridge over that API may cancel the caller's wait, but the underlying operation can continue. Model that explicitly as abandonment, define late-callback and side-effect handling, and do not label the bridge cancellation-safe.
 
 Anti-pattern:
 
