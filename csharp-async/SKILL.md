@@ -1,6 +1,6 @@
 ---
 name: csharp-async
-description: Production C# and .NET asynchronous design, implementation, debugging, and review. Use when working with Task, ValueTask, IAsyncEnumerable, CancellationToken, async disposal, stream and SSE readers, timeout and retry behavior, or ambiguous concurrency and cancellation semantics in async code.
+description: Production C# and .NET 9+ asynchronous design, implementation, debugging, and review. Use when working with Task, ValueTask, IAsyncEnumerable, CancellationToken, async disposal, stream and SSE readers, timeout and retry behavior, or ambiguous concurrency and cancellation semantics in async code.
 ---
 
 # C# Async
@@ -9,53 +9,40 @@ description: Production C# and .NET asynchronous design, implementation, debuggi
 
 Use this skill to make async behavior explicit and defensible. Treat async code as a contract problem first: define ownership of cancellation, completion, buffering, retries, concurrency, and context capture before changing syntax.
 
+Assume SDK-style projects targeting .NET 9 or later. Respect the repository's pinned SDK and analyzer policy rather than adding compatibility settings for older targets.
+
 Read [references/async-reference.md](references/async-reference.md) when the task involves stream readers, cancellation edge cases, `ValueTask`, `IAsyncEnumerable`, `IAsyncDisposable`, `Channel<T>`, `TaskCompletionSource<T>`, or library-vs-application async policy.
 
 This skill is intentionally denser than a normal rule sheet. Async failures are usually not local syntax bugs; they are boundary and contract bugs. Use the reference as a compact field manual, not a glossary.
 
-This skill is not a slogan generator. If a rule seems universal, assume it is incomplete until you identify the boundary, host model, failure semantics, and operational consequences.
-
 If the async claim is contested, ground it in this order:
 
 1. Microsoft / .NET contract
-2. Stephen Toub runtime explanation
+2. runtime and language behavior established by primary expert sources
 3. simplest architecture that preserves the contract
 4. operational evidence that proves the contract under failure
 
-Use this review order for hard async problems:
+## Engineering Posture
 
-1. Runtime semantics lens: what actually happens across awaits, continuations, and context flow.
-2. Simplicity lens: remove fake async, needless abstraction, and disguised blocking.
-3. Operations lens: prove cancellation, timeout, retry, shutdown, and observability behavior.
+- Treat async work as ownership and lifecycle contracts rather than syntax placement.
+- Model cancellation, timeout, abandonment, retry, cleanup, and visible completion as separate behaviors.
+- Preserve correctness and explicit semantics before optimizing for brevity; among correct designs, choose the simplest.
+- Select primitives from the required behavior rather than stylistic preference.
+- Use analyzer results as evidence and deterministic failure tests as proof.
+- Make production async work observable enough to diagnose cancellation, duplicate work, incomplete cleanup, and abandonment.
 
-## Core Beliefs
+## Reasoning Guardrails
 
-- Async bugs are usually contract bugs, not syntax bugs.
-- Primitive choice is architecture, not decoration.
-- Timeout, cancellation, retry, cleanup, and visibility are separate concerns.
-- Simpler code wins only if it preserves the real contract.
-- Analyzer compliance is weaker than behavioral correctness.
-- A pattern is not production-ready unless it is observable and testable under failure.
+Before recommending or implementing an async change, confirm:
 
-## Skeptic Guardrails
+- Which runtime or API contract governs the behavior?
+- Who owns starting, observing, cancelling, and cleaning up the operation?
+- Which operations are intentionally allowed to overlap?
+- Does the recommendation preserve behavior or only change syntax?
+- Does it apply to this host boundary: application, UI, server, worker, or library?
+- Can failure, cancellation, abandonment, and duplicate effects be distinguished?
 
-Apply these checks before recommending a pattern:
-
-- Is this a real rule, or a context-specific heuristic?
-- Does this recommendation change semantics, or only style?
-- Would this advice still hold in UI code, server code, and library code?
-- Can the failure still be diagnosed after the change?
-- Are we fixing the contract, or only moving the await around?
-
-## Quick Rejects
-
-Reject these statements unless the code proves otherwise:
-
-- "`async` means another thread."
-- "`ConfigureAwait(false)` guarantees a thread switch."
-- "`Task.Run` fixes blocking I/O."
-- "`ValueTask` is a better default than `Task`."
-- "The warning is gone, so the async bug is fixed."
+Resolve or escalate any undefined answer that materially changes externally visible behavior before implementation.
 
 ## Workflow
 
@@ -114,16 +101,12 @@ Read the reference sections before choosing:
 
 Apply these rules unless the codebase has a stronger documented policy:
 
-- Do not call `.Result`, `.Wait()`, or `.GetAwaiter().GetResult()` in async flows.
-- Do not use `async void` except for event handlers.
-- Do not probe synchronous state in async loops when the API can complete asynchronously. Example: avoid `reader.EndOfStream` in async methods; read until `ReadLineAsync(...)` returns `null`.
-- Pass `CancellationToken` into the actual async operation when an overload exists; do not only check the token between awaits.
+- Await asynchronous work end-to-end. Isolate an unavoidable synchronous bridge at an explicitly documented synchronous boundary.
+- Return `Task` or `Task<T>` from async methods; reserve `async void` for genuine event handlers.
+- Drive async loops from asynchronous operation results. For example, read until `ReadLineAsync(...)` returns `null` instead of probing `reader.EndOfStream`.
+- Propagate cancellation through operations that can still stop while preserving their documented consistency contract. Define the point after which cancellation cannot be honored safely; then finish or compensate the operation, passing `CancellationToken.None` downstream when cancellation would misreport a committed effect or interrupt required cleanup.
 - Use `await using` for `IAsyncDisposable`.
-- Give the first `IAsyncDisposable.DisposeAsync()` caller ownership of cleanup and require that caller to await it. Complete later calls synchronously and successfully, and invoke the underlying disposer exactly once.
-- Publish the transition to `Stopping` or `Disposed` before invoking underlying cleanup so instance methods observe the lifecycle change immediately.
-- Use synchronization to publish state, release it, and then invoke user, provider, enumerator, or other external cleanup. Async calls can execute synchronously before returning an incomplete awaitable.
-- Consume each underlying `ValueTask` exactly once. Convert it once to `Task` when a separate documented contract requires multiple completion observers.
-- Represent coordinated multi-caller shutdown with a separately named `Task`-based close operation or completion property while preserving `IAsyncDisposable` repeated-call semantics.
+- Apply the async-disposal contract in [the reference](references/async-reference.md#repeated-and-concurrent-disposal): publish lifecycle state before cleanup, give the first caller ownership, invoke underlying disposal once, and complete later calls synchronously and successfully.
 - In library/infrastructure code, prefer `ConfigureAwait(false)` unless the code must resume on a captured context.
 - For `TaskCompletionSource<T>`, prefer `TaskCreationOptions.RunContinuationsAsynchronously`.
 - For `SemaphoreSlim`, always `Release()` in `finally`.
@@ -175,7 +158,12 @@ Also require explicit observability fields for async incidents:
 - retry lineage
 - stream termination cause
 
-### 6. Test the real async contract
+### 6. Validate with two gates
+
+Complete both validation gates in [the reference](references/async-reference.md#static-and-lifecycle-validation):
+
+1. Run the repository's compiler and analyzer workflow. Inspect its .NET 9+ SDK and analysis configuration first, then report the commands, diagnostics, and disposition of relevant findings.
+2. Prove the lifecycle contract with deterministic tests. Analyzer cleanliness does not prove correct completion, cancellation, abandonment, disposal, timeout, or concurrency behavior.
 
 Test behavior, not just syntax:
 
@@ -184,10 +172,7 @@ Test behavior, not just syntax:
 - timeout vs active streaming
 - duplicate-start rejection
 - retry lineage or idempotency rules
-- disposal under failure
-- synchronous and asynchronous disposal failure observed by the first caller
-- repeated and concurrent disposal invokes underlying cleanup once while later calls complete synchronously and successfully
-- lifecycle state prevents new resource use from the moment disposal begins, including while cleanup is incomplete
+- the async-disposal cases defined in [the reference](references/async-reference.md#repeated-and-concurrent-disposal)
 - each stateful resource has one documented owner and only its declared operation combinations overlap
 - shutdown closes admission, observes admitted work, and then releases the resource
 - callback or continuation reentrancy if `TaskCompletionSource<T>` is involved
@@ -228,7 +213,7 @@ Use this mode when auditing existing async code:
 - find hidden duplicate work
 - find streaming code that conflates EOF with success
 - find ambient-context assumptions that are described incorrectly
-- find tests that never exercise cancellation, timeout, or concurrency
+- find missing cancellation, timeout, and concurrency coverage for supported lifecycle paths
 
 ### Triage mode
 

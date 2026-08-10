@@ -4,13 +4,6 @@
 
 Use this reference when the async behavior is non-trivial or when a code review needs stronger reasoning than "it compiles" or "the warning is gone."
 
-For contested async questions, prefer this reasoning order:
-
-1. official .NET / Microsoft Learn contract
-2. Stephen Toub runtime explanation
-3. simplest architecture that preserves the contract
-4. operational evidence that the contract can be debugged at 2 AM
-
 ## Core Model
 
 Async code is not mainly about syntax sugar. It is about preserving a correct contract across suspension points. The contract includes:
@@ -54,7 +47,7 @@ Risks:
 - it should usually be awaited once
 - it complicates composition and storage
 
-If you cannot defend `ValueTask` with measurable or structural reasons, use `Task`.
+Use `Task` by default; choose `ValueTask` when measurable or structural reasons justify its additional constraints.
 
 ### `IAsyncEnumerable<T>`
 
@@ -93,7 +86,12 @@ When a workload requires multiple consumers, put a queue or `Channel<T>` at the 
 
 ## Cancellation
 
-Cancellation must be pushed into the awaited operation whenever possible.
+Propagate cancellation into awaited operations while they can still stop without violating their consistency contract. Define the point of no cancellation before implementation:
+
+- before that point, pass the caller's token into the real awaited work;
+- after an irreversible or externally visible effect, finish or compensate the operation;
+- pass `CancellationToken.None` after that point when downstream cancellation could misreport committed work or interrupt required cleanup;
+- return success when the requested effect completed successfully, even if cancellation was requested too late to honor safely.
 
 Weak pattern:
 
@@ -130,9 +128,9 @@ Cancellation questions to settle:
 
 ## Async Stream Readers
 
-### Avoid synchronous probes in async loops
+### Drive async loops from asynchronous operations
 
-Do not use synchronous state checks such as `StreamReader.EndOfStream` in async methods. Microsoft documents that `EndOfStream` may issue a synchronous read if EOF has not yet been observed.
+Drive async loops from the asynchronous read result. For example, use `ReadLineAsync(...)` until it returns `null`; Microsoft documents that `StreamReader.EndOfStream` may issue a synchronous read when EOF has not yet been observed.
 
 Production implication:
 
@@ -165,7 +163,7 @@ If the stream closes without a final delimiter, decide whether to:
 - discard it
 - surface it as protocol error
 
-Do not leave this ambiguous.
+Make the trailing-buffer policy explicit.
 
 ## Async Streams: Producer And Consumer Contracts
 
@@ -220,7 +218,7 @@ Important nuance:
 - it does not guarantee a different thread or different context after the await
 - if the awaited operation is already complete, execution may continue synchronously on the current thread
 
-Do not cargo-cult this rule. Know which side of the boundary you are on, and do not describe `ConfigureAwait(false)` as a hard thread-switch guarantee.
+Choose this policy from the actual host boundary, and describe `ConfigureAwait(false)` precisely as a context-capture choice rather than a hard thread-switch guarantee.
 
 ## Framework Boundary Notes
 
@@ -230,7 +228,7 @@ Async policy changes by host model. State that policy explicitly.
 
 - default to not depending on a caller's context
 - prefer `ConfigureAwait(false)` unless there is a documented reason not to
-- do not assume UI affinity, request affinity, or ambient state ownership
+- remain independent of UI affinity, request affinity, and caller-owned ambient state
 
 ### ASP.NET Core / server code
 
@@ -241,7 +239,7 @@ Async policy changes by host model. State that policy explicitly.
 ### WPF / WinForms / UI code
 
 - UI access is a real context-affinity constraint
-- do not blindly apply library rules inside UI event handlers or view-model glue
+- preserve required UI affinity in event handlers and view-model glue while isolating infrastructure work behind context-independent boundaries
 - isolate UI-bound code from infrastructure code so the boundary is clear
 
 ### Worker / console services
@@ -268,7 +266,7 @@ This is ambient state flow across async boundaries. It includes things like `Asy
 
 Review implications:
 
-- if the code depends on `AsyncLocal`, tracing scope, or impersonation, do not reason about it only in terms of `ConfigureAwait`
+- when code depends on `AsyncLocal`, tracing scope, or impersonation, analyze `ExecutionContext` independently from `ConfigureAwait`
 - if a bug smells like "wrong ambient value after await", inspect `ExecutionContext`
 - if a bug smells like "wrong thread or UI access after await", inspect `SynchronizationContext` and `TaskScheduler`
 
@@ -409,7 +407,7 @@ Required behavioral tests:
 
 ## Timeouts, Retries, and Streaming
 
-Do not collapse these into one concept.
+Model these as separate operational contracts.
 
 - total timeout: upper bound for the whole operation
 - idle timeout: no progress observed for some period
@@ -478,7 +476,7 @@ if (completed != operation)
 await operation.ConfigureAwait(false);
 ```
 
-Use this only when you are intentionally modeling a race and you have decided what happens to the still-running operation if it loses. Do not treat this as a drop-in timeout primitive.
+Use this for an intentional race with an explicit policy for the still-running losing operation. Prefer `WaitAsync(...)` or cooperative cancellation for ordinary timeout contracts.
 
 Anti-pattern:
 
@@ -519,7 +517,7 @@ Rules:
 
 - pair every successful `WaitAsync(...)` with `Release()` in `finally`
 - decide whether fairness matters; `SemaphoreSlim` is not a strict fairness guarantee
-- do not use it as a substitute for durable queueing or distributed locking
+- use a durable queue for owned work lifecycles and a distributed lock for cross-process exclusion
 
 Review questions:
 
@@ -538,7 +536,7 @@ Rules:
 - pass the originating cancellation token to `TrySetCanceled(token)` so the resulting `OperationCanceledException` preserves cancellation identity
 - define whether cancellation means request, producer acknowledgment, or caller abandonment
 - prefer `TrySetResult` / `TrySetException` / `TrySetCanceled` when multiple completion races are possible
-- do not use `TaskCompletionSource<T>` as a queue, scheduler, or general orchestration substitute
+- use `TaskCompletionSource<T>` only to represent external completion; use a queue, scheduler, or orchestration primitive to own work
 
 Review questions:
 
@@ -615,14 +613,10 @@ Parallelism is not free. Use it only when the work is actually independent and d
 
 ## `ValueTask` Consumer Hazards
 
-The producer-side decision to return `ValueTask` creates consumer-side rules.
+The producer-side decision to return `ValueTask` creates consumer-side rules. Consume each instance exactly once through one of these shapes:
 
-Do not casually:
-
-- await the same `ValueTask` multiple times
-- hand it to multiple consumers
-- store it for later if task-like semantics are actually needed
-- combine it with APIs that assume a reusable `Task`
+- await it directly once; or
+- convert it once with `AsTask()` when multiple consumers, storage, repeated awaits, or reusable task semantics are required.
 
 If the consumer needs task semantics, convert deliberately:
 
@@ -743,11 +737,11 @@ The key properties are:
 - the producer invokes the cancellation callback only after it has reached its documented terminal state
 - `TrySetCanceled(cancellationToken)` preserves cancellation identity for the awaiting caller
 - the returned subscription detaches callbacks after the acknowledged terminal result
-- continuations do not inline unpredictably into the producer callback
+- continuations are scheduled asynchronously rather than inlined into the producer callback
 
 `CancellationToken.IsCancellationRequested` proves that cancellation was requested; it does not prove that the producer terminated. The cancellation callback in this contract is the producer's acknowledgment that it has stopped and will not publish another effect through this operation.
 
-A callback API that cannot accept cancellation or acknowledge termination cannot provide this contract. A bridge over that API may cancel the caller's wait, but the underlying operation can continue. Model that explicitly as abandonment, define late-callback and side-effect handling, and do not label the bridge cancellation-safe.
+A callback API that cannot accept cancellation or acknowledge termination cannot provide this contract. A bridge over that API may cancel the caller's wait while the underlying operation continues. Model that explicitly as abandonment, define late-callback and side-effect handling, and reserve the cancellation-safe label for producer-acknowledged termination.
 
 Anti-pattern:
 
@@ -864,6 +858,83 @@ Why this is weak:
 - queued items can be stranded silently
 - shutdown state is implied instead of contractual
 
+## Static and Lifecycle Validation
+
+Async validation has two required gates. This workflow assumes SDK-style projects targeting .NET 9 or later.
+
+### Gate 1: compiler and analyzer validation
+
+Inspect the repository policy before running or interpreting diagnostics:
+
+- `global.json`
+- `.editorconfig` and `.globalconfig`
+- `Directory.Build.props` and `Directory.Build.targets`
+- affected project files and analyzer package references
+- `AnalysisLevel`, `AnalysisMode`, and `SdkAnalysisLevel`
+- `TreatWarningsAsErrors`, `CodeAnalysisTreatWarningsAsErrors`, and `NoWarn`
+
+Use the SDK's built-in analyzer ownership for .NET 9+ projects. Preserve an existing package-based analyzer policy and a pinned `AnalysisLevel`, reporting any ownership conflict explicitly.
+
+Run the repository's canonical build. If none is documented, use:
+
+```powershell
+dotnet build <solution-or-project> --no-restore
+```
+
+Determine the effective enablement state of each focused diagnostic before interpreting build output. Review:
+
+- `CS4014`, `CS1998`, and `CS1996`
+- `CA1849`, `CA2012`, `CA2016`, `CA2024`, and `CA2025`
+- context-sensitive `CA2007` findings
+- ownership-related `CA2000` and `CA2213` findings
+- `CA2247` for the wrong options type passed to `TaskCompletionSource<T>`; this narrow rule does not prove that the completion source is otherwise correct
+- `CA2261` when `ConfigureAwaitOptions.SuppressThrowing` is used
+
+For each applicable diagnostic, record one of these outcomes:
+
+- enabled and produced no finding;
+- enabled and its finding was addressed;
+- disabled, suppressed, or excluded by repository policy;
+- unavailable in the selected SDK or analyzer package;
+- manually inspected because static enforcement was unavailable;
+- not applicable, with a concrete reason.
+
+An absent diagnostic is evidence only after its rule is known to be enabled. Build success alone does not prove that every focused rule executed.
+
+If configured coverage is uncertain, run this separately and label it as an additional diagnostic build, not the repository's configured policy:
+
+```powershell
+dotnet build <solution-or-project> --no-restore -p:AnalysisLevel=latest-Recommended
+```
+
+This diagnostic build enables the selected recommended profile; it does not guarantee that every focused rule above is included. Re-evaluate each rule's effective state after the build.
+
+Optionally check configured, fixable analyzer findings:
+
+```powershell
+dotnet format <solution-or-project> analyzers --verify-no-changes --no-restore
+```
+
+Classify each relevant finding as fixed, tracked, intentionally suppressed with a concrete reason, or pre-existing and unaffected. Report the exact commands, effective rule states, and results. Claim analyzer cleanliness only for rules demonstrated to be enabled and executed.
+
+### Gate 2: lifecycle validation
+
+For every affected asynchronous operation, establish and test:
+
+- who starts it and who owns its terminal completion
+- how success, failure, and cancellation are reported
+- whether cancellation stops the operation, stops only the wait, or does both
+- how a producer acknowledges cancellation and completes cleanup
+- whether work, callbacks, side effects, or exceptions can remain active after the caller resumes
+- which resource is owned and disposed; ordinary `Task` instances generally are not the owned resource
+- whether continuations can run inline
+- whether each `ValueTask` is consumed once or converted once to `Task`
+- how early async-stream termination performs cleanup
+
+Exercise success, fault, cancellation, timeout, disposal, and relevant races. An analyzer can identify a suspicious source pattern; it cannot prove task completion, producer termination, cleanup, or race safety.
+
+These gates encode a common thread in primary async guidance: use task-returning APIs for composability and testability, keep cancellation cooperative and explicit, reason from task and continuation lifecycles, and make early termination clean up owned state. Jeffrey Richter's `AsyncEnumerator` is historical context for those lifecycle principles, not current `IAsyncEnumerable<T>` API guidance.
+
 ## Testing Async Code
 
 Minimum meaningful async tests usually include:
@@ -876,11 +947,11 @@ Minimum meaningful async tests usually include:
 - duplicate-start race
 - retry attempt linkage
 
-Avoid fake tests that:
+Build meaningful tests that:
 
-- only assert a method returned
-- replace real async edges with synchronous stubs
-- never exercise cancellation or EOF
+- assert the documented terminal state and visible effects;
+- preserve asynchronous control over real async edges; and
+- exercise applicable cancellation and EOF paths.
 
 For production review, also ask whether tests can deterministically force:
 
@@ -975,41 +1046,18 @@ When async behavior is broken in production, work in this order:
 
 The most common async incident mistake is patching the await site while leaving identity, timeout, or ownership undefined.
 
-## False Statements To Reject
+## Runtime Semantics
 
-Reject these in review unless someone can prove a very narrow exception:
+- An async method begins executing synchronously and suspends only when it reaches an incomplete await; `async` does not create a thread by itself.
+- `Task.Run` schedules work on the thread pool and is appropriate for CPU-bound application work when that boundary is intentional; it does not make blocking I/O scalable.
+- `ConfigureAwait(false)` controls `SynchronizationContext` and `TaskScheduler` capture. `ExecutionContext` state such as `AsyncLocal` flows independently.
+- `ValueTask` is a constrained performance primitive. Consume an instance once, or convert it once to `Task` when task-like multi-consumer semantics are required.
+- Analyzer output supplies review evidence; behavioral tests prove cancellation, concurrency, retry, and cleanup contracts.
+- Fire-and-forget work requires explicit ownership, exception observation, shutdown behavior, and visibility.
+- `SemaphoreSlim` provides an asynchronous gate; queues and schedulers own work lifecycles.
+- `TaskCompletionSource<T>` represents completion of externally owned work; it does not schedule or queue that work.
 
-- "`async` makes the method run on another thread."
-- "`async` makes the method asynchronous even without a meaningful await."
-- "`Task.Run` is how we make blocking I/O scalable."
-- "`ConfigureAwait(false)` guarantees continuation on a different thread."
-- "`ConfigureAwait(false)` prevents `AsyncLocal` from flowing."
-- "`ValueTask` is just a faster `Task` and should be preferred."
-- "If the analyzer warning is gone, the async bug is fixed."
-- "Fire-and-forget is fine as long as we log exceptions somewhere."
-- "`SemaphoreSlim` is basically a queue."
-- "`TaskCompletionSource<T>` is a convenient scheduler."
-
-Why these are wrong:
-
-- `async` enables suspension at `await`; it does not create a thread by itself.
-- `Task.Run` may help responsiveness for CPU-bound work in app code, but it does not remove the scalability cost of synchronous I/O.
-- `ConfigureAwait(false)` affects `SynchronizationContext` and `TaskScheduler` capture, not `ExecutionContext` flow such as `AsyncLocal`.
-- `ValueTask` is a constrained performance tool, not a universal replacement.
-- Analyzer compliance is weaker than behavioral correctness.
-- `SemaphoreSlim` gates access; it does not model durable work ownership or queued lifecycle.
-- `TaskCompletionSource<T>` models a completion, not a work-dispatch system.
-
-## Specific Microsoft Guidance Worth Remembering
-
-- Stephen Toub's async FAQ: marking a method `async` does not force asynchronous completion, and invocation still begins synchronously.
-- Stephen Toub's `ConfigureAwait` FAQ: `ConfigureAwait(false)` does not guarantee leaving the original context if the awaited work is already complete.
-- Stephen Toub's `ConfigureAwait` FAQ: `AsyncLocal` flows independently of `ConfigureAwait(false)` because it is part of `ExecutionContext`.
-- Microsoft Learn `DisposeAsync` guidance: nonsealed async-disposable types should expose `DisposeAsyncCore()`, and `await using` has its own `ConfigureAwait` guidance.
-- Stephen Toub's `ValueTask` guidance: do not await a `ValueTask` multiple times or concurrently; convert to `Task` with `AsTask()` if you need task-like flexibility.
-- Microsoft guidance on async streams and `ReadAllAsync` should drive `Channel<T>` consumption decisions, not hand-rolled polling loops.
-
-## Official Sources
+## Primary Sources
 
 Use these first when in doubt:
 
@@ -1029,7 +1077,18 @@ Concrete references:
 - `https://learn.microsoft.com/en-us/dotnet/standard/garbage-collection/implementing-disposeasync`
 - `https://learn.microsoft.com/en-us/dotnet/core/extensions/channels`
 - `https://learn.microsoft.com/en-us/dotnet/api/system.threading.tasks.taskcreationoptions`
+- `https://learn.microsoft.com/en-us/dotnet/core/project-sdk/msbuild-props`
+- `https://learn.microsoft.com/en-us/dotnet/fundamentals/code-analysis/configuration-files`
+- `https://learn.microsoft.com/en-us/dotnet/core/install/upgrade`
 - `https://learn.microsoft.com/en-us/dotnet/fundamentals/code-analysis/quality-rules/ca2247`
+- `https://learn.microsoft.com/en-us/archive/msdn-magazine/2013/march/async-await-best-practices-in-asynchronous-programming`
+- `https://blog.stephencleary.com/2022/02/cancellation-1-overview.html`
+- `https://blog.stephencleary.com/2023/11/configureawait-in-net-8.html`
+- `https://devblogs.microsoft.com/premier-developer/recommended-patterns-for-cancellationtoken/`
 - `https://devblogs.microsoft.com/dotnet/configureawait-faq/`
 - `https://devblogs.microsoft.com/dotnet/executioncontext-vs-synchronizationcontext/`
 - `https://devblogs.microsoft.com/dotnet/understanding-the-whys-whats-and-whens-of-valuetask/`
+- `https://devblogs.microsoft.com/dotnet/how-do-i-cancel-non-cancelable-async-operations/`
+- `https://devblogs.microsoft.com/dotnet/dont-forget-to-complete-your-tasks/`
+- `https://codeblog.jonskeet.uk/category/eduasync/`
+- `https://learn.microsoft.com/en-us/archive/msdn-magazine/2007/november/concurrent-affairs-simplified-apm-with-csharp`
